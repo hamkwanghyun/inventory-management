@@ -1,8 +1,6 @@
 // ===========================================
 // 유통기한 관리 시스템 — Refactored
 // ===========================================
-// Phase 3-1: DOMContentLoaded 콜백으로 전역 스코프 오염 방지
-// Phase 3-3: window.onload → DOMContentLoaded 전환
 document.addEventListener('DOMContentLoaded', function () {
 
   // ========================================
@@ -10,17 +8,20 @@ document.addEventListener('DOMContentLoaded', function () {
   // ========================================
   const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwD8AR3Csj153b_i1t5SKcd_KVib52-EDhhKX41A-deCzwXpsPUlB046a_lnQarY5fs/exec";
 
-  // Phase 2-4: 정규식 상수화 (Single Source of Truth)
-  const CODE_PATTERN = /^(FC|DY|PT)\d{7}$/;
+  // 정규식 상수화 (Single Source of Truth)
+  const CODE_PATTERN = /^(FC|DY|PT|DD)\d{7}$/;
 
-  // Phase 2-2: 캐시 유효시간 (30초)
+  // 캐시 유효시간 (30초)
   const CACHE_TTL = 30000;
 
-  // Phase 5: 페이지네이션 단위
+  // 페이지네이션 단위
   const PAGE_SIZE = 50;
 
+  // 로컬스토리지 대기열 키
+  const STAGED_STORAGE_KEY = 'inventory_staged_items';
+
   // ========================================
-  // 상태 (전역 → 클로저 스코프)
+  // 상태 (클로저 스코프)
   // ========================================
   let storedPin = "";
   let allProducts = [];
@@ -28,30 +29,31 @@ document.addEventListener('DOMContentLoaded', function () {
   let currentFilter = "폐기";
   let lastFetchTime = 0;
   let searchTimer = null;
+  let coldStartTimer = null;
   let currentPage = 1;
   let pendingDeleteItem = null; // 삭제 대기 중인 물품 정보
-  let isDeleting = false; // 삭제 진행 중 중복 방지
+  let isDeleting = false;       // 삭제 진행 중 중복 방지
 
   // ========================================
-  // Phase 2-3: DOM 요소 캐싱
+  // DOM 요소 캐싱
   // ========================================
   const DOM = {
-    productCode:  document.getElementById('productCode'),
-    productName:  document.getElementById('productName'),
-    expiryDate:   document.getElementById('expiryDate'),
-    receivedDate: document.getElementById('receivedDate'),
-    inspector:    document.getElementById('inspector'),
-    pinModal:     document.getElementById('pinModal'),
-    pinInput:     document.getElementById('pinInput'),
-    floatingBtn:  document.getElementById('floatingBatchBtn'),
-    cartSection:  document.getElementById('cartSection'),
-    cartList:     document.getElementById('cartList'),
-    productList:  document.getElementById('productList'),
-    searchInput:  document.getElementById('searchInput'),
-    loading:      document.getElementById('loading'),
-    entryForm:    document.getElementById('entryForm'),
-    tabBtnInput:  document.getElementById('tab-btn-input'),
-    tabBtnList:   document.getElementById('tab-btn-list'),
+    productCode:      document.getElementById('productCode'),
+    productName:      document.getElementById('productName'),
+    expiryDate:       document.getElementById('expiryDate'),
+    receivedDate:     document.getElementById('receivedDate'),
+    inspector:        document.getElementById('inspector'),
+    pinModal:         document.getElementById('pinModal'),
+    pinInput:         document.getElementById('pinInput'),
+    floatingBtn:      document.getElementById('floatingBatchBtn'),
+    cartSection:      document.getElementById('cartSection'),
+    cartList:         document.getElementById('cartList'),
+    productList:      document.getElementById('productList'),
+    searchInput:      document.getElementById('searchInput'),
+    loading:          document.getElementById('loading'),
+    entryForm:        document.getElementById('entryForm'),
+    tabBtnInput:      document.getElementById('tab-btn-input'),
+    tabBtnList:       document.getElementById('tab-btn-list'),
     deleteModal:      document.getElementById('deleteModal'),
     deleteModalMsg:   document.getElementById('deleteModalMessage'),
     deleteCancelBtn:  document.getElementById('deleteCancelBtn'),
@@ -60,27 +62,73 @@ document.addEventListener('DOMContentLoaded', function () {
   };
 
   // ========================================
-  // Phase 1-1: XSS 방어 유틸리티
+  // 유틸리티
   // ========================================
+
+  // XSS 방어 유틸리티
   function escapeHTML(str) {
+    if (!str) return '';
     const div = document.createElement('div');
     div.textContent = str;
     return div.innerHTML;
   }
 
-  // ========================================
-  // Phase 1-2: 검색 디바운싱
-  // ========================================
+  // 동적 상태 계산 유틸리티 (서버 수식 부하 제거 및 무결성 보장)
+  function calculateStatus(expiryDateStr) {
+    if (!expiryDateStr) return "기타";
+    var parts = String(expiryDateStr).split('-');
+    if (parts.length !== 3) return "기타";
+
+    var expYear = parseInt(parts[0], 10);
+    var expMonth = parseInt(parts[1], 10) - 1;
+    var expDay = parseInt(parts[2], 10);
+    if (isNaN(expYear) || isNaN(expMonth) || isNaN(expDay)) return "기타";
+
+    var today = new Date();
+    var monthDiff = (expYear - today.getFullYear()) * 12 + (expMonth - today.getMonth());
+
+    if (monthDiff <= 1) return "폐기";
+    if (monthDiff <= 3) return "유통기한 임박상품";
+    return "OK";
+  }
+
+  // 검색 디바운싱 (입력 시 1페이지로 리셋)
   function debouncedSearch() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(renderList, 200);
+    searchTimer = setTimeout(function () {
+      currentPage = 1;
+      renderList();
+    }, 200);
+  }
+
+  // ========================================
+  // 대기열(장바구니) localStorage 영속화
+  // ========================================
+  function loadStagedItems() {
+    try {
+      var saved = localStorage.getItem(STAGED_STORAGE_KEY);
+      stagedItems = saved ? JSON.parse(saved) : [];
+    } catch (e) {
+      console.warn("대기열 복원 실패:", e);
+      stagedItems = [];
+    }
+    renderCart();
+  }
+
+  function saveStagedItems() {
+    try {
+      localStorage.setItem(STAGED_STORAGE_KEY, JSON.stringify(stagedItems));
+    } catch (e) {
+      console.error("대기열 저장 실패:", e);
+    }
+    renderCart();
   }
 
   // ========================================
   // 초기화
   // ========================================
   function init() {
-    // Phase 2-4: HTML pattern 속성을 JS에서 세팅
+    // HTML pattern 속성을 JS에서 세팅
     DOM.productCode.pattern = CODE_PATTERN.source;
 
     // 입고날짜 기본값: 오늘
@@ -90,22 +138,26 @@ document.addEventListener('DOMContentLoaded', function () {
     const savedInspector = localStorage.getItem('lastInspector');
     if (savedInspector) DOM.inspector.value = savedInspector;
 
-    // PIN 세션 복원
-    const localPin = sessionStorage.getItem('userPin');
-    if (localPin) {
-      storedPin = localPin;
-      DOM.pinModal.removeAttribute('open');
-    }
+    // 대기열(장바구니) 로컬스토리지에서 복원 (새로고침 유실 방지)
+    loadStagedItems();
 
     // 이벤트 바인딩
     bindEvents();
 
-    // 백그라운드 데이터 로드 (캐싱)
-    fetchProducts();
+    // PIN 세션 복원 및 데이터 로드
+    const localPin = sessionStorage.getItem('userPin');
+    if (localPin) {
+      storedPin = localPin;
+      DOM.pinModal.removeAttribute('open');
+      // PIN이 존재하면 백그라운드 데이터 사전 조회
+      fetchProducts();
+    } else {
+      DOM.pinModal.setAttribute('open', true);
+    }
   }
 
   // ========================================
-  // Phase 3-2: addEventListener 일괄 바인딩
+  // 이벤트 일괄 바인딩
   // ========================================
   function bindEvents() {
     // 탭 전환
@@ -115,13 +167,13 @@ document.addEventListener('DOMContentLoaded', function () {
     // 입고 폼 제출
     DOM.entryForm.addEventListener('submit', addToCart);
 
-    // 검색 입력 (디바운싱)
+    // 검색 입력 (디바운싱 & 페이지 리셋)
     DOM.searchInput.addEventListener('input', debouncedSearch);
 
     // 플로팅 일괄 전송 버튼
     DOM.floatingBtn.addEventListener('click', submitBatch);
 
-    // 필터 버튼 — 이벤트 위임 (data-filter 속성 활용)
+    // 필터 버튼 — 이벤트 위임
     document.querySelector('.filter-group').addEventListener('click', function (e) {
       var btn = e.target.closest('.filter-btn');
       if (btn && btn.dataset.filter) {
@@ -131,10 +183,13 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // PIN 모달 확인 버튼
     document.querySelector('#pinModal footer button').addEventListener('click', savePin);
+    DOM.pinInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') savePin();
+    });
 
-    // 상품코드 유효성 검사 메시지 (인라인 oninvalid/oninput 대체)
+    // 상품코드 유효성 검사 메시지
     DOM.productCode.addEventListener('invalid', function () {
-      this.setCustomValidity('FC, DY, PT로 시작하는 9자리 코드를 입력해 주세요.');
+      this.setCustomValidity('FC, DY, PT, DD로 시작하는 9자리 코드를 입력해 주세요.');
     });
 
     // 상품코드 입력: 자동 대문자 변환 + 자동완성 + 유효성 초기화
@@ -178,7 +233,7 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   // ========================================
-  // Phase 2-1: 데이터 Fetch 통합 (중복 제거)
+  // 데이터 Fetch (콜드 스타트 피드백 & PIN 인증 연동)
   // ========================================
   function fetchProducts(options) {
     var showUI = options && options.showUI;
@@ -186,23 +241,56 @@ document.addEventListener('DOMContentLoaded', function () {
     if (showUI) {
       DOM.productList.innerHTML = '';
       DOM.loading.style.display = 'block';
+      DOM.loading.textContent = '데이터를 불러오는 중...';
+
+      // GAS Cold Start 대응: 2.5초 이상 지연 시 안내 문구 변경
+      clearTimeout(coldStartTimer);
+      coldStartTimer = setTimeout(function () {
+        DOM.loading.innerHTML = '서버를 깨우는 중입니다. 잠시만 기다려 주세요... ⏳';
+      }, 2500);
     }
 
-    return fetch(GAS_WEB_APP_URL)
+    // PIN 파라미터 전달
+    var url = GAS_WEB_APP_URL;
+    if (storedPin) {
+      url += "?pin=" + encodeURIComponent(storedPin);
+    }
+
+    return fetch(url)
       .then(function (res) { return res.json(); })
       .then(function (res) {
         if (res.result === "success") {
-          allProducts = res.data;
+          // 데이터의 상태값 보정 (시트 수식 부하 완화 fallback)
+          allProducts = res.data.map(function (item) {
+            if (!item.status) {
+              item.status = calculateStatus(item.expiryDate);
+            }
+            return item;
+          });
+
           lastFetchTime = Date.now();
           if (showUI) renderList();
+        } else {
+          if (res.code === "UNAUTHORIZED" || (res.message && res.message.includes("인증 실패"))) {
+            sessionStorage.removeItem('userPin');
+            storedPin = "";
+            DOM.pinModal.setAttribute('open', true);
+            if (showUI) alert("인증 실패: 유효하지 않은 비밀번호입니다.");
+          } else {
+            if (showUI) alert("조회 중 오류 발생: " + res.message);
+          }
         }
       })
       .catch(function (err) {
-        if (showUI) alert("조회 중 오류 발생");
-        else console.log("백그라운드 로드 실패");
+        if (showUI) alert("조회 중 통신 오류가 발생했습니다: " + err);
+        else console.log("백그라운드 로드 실패:", err);
       })
       .finally(function () {
-        if (showUI) DOM.loading.style.display = 'none';
+        if (coldStartTimer) clearTimeout(coldStartTimer);
+        if (showUI) {
+          DOM.loading.style.display = 'none';
+          DOM.loading.textContent = '데이터를 불러오는 중...';
+        }
       });
   }
 
@@ -215,10 +303,13 @@ document.addEventListener('DOMContentLoaded', function () {
     storedPin = pinVal;
     sessionStorage.setItem('userPin', pinVal);
     DOM.pinModal.removeAttribute('open');
+
+    // PIN 인증 완료 후 데이터 조회
+    fetchProducts({ showUI: true });
   }
 
   // ========================================
-  // Phase 2-2: 탭 전환 (캐시 기반 조회)
+  // 탭 전환 (캐시 기반 조회)
   // ========================================
   function switchTab(tabId) {
     document.querySelectorAll('.tab-content, .nav-tab').forEach(function (el) {
@@ -233,9 +324,9 @@ document.addEventListener('DOMContentLoaded', function () {
       DOM.tabBtnList.classList.add('active');
       DOM.floatingBtn.style.display = 'none';
 
-      // 캐시 유효시간 내면 서버 호출 생략
+      // 캐시 유효시간(30초) 초과 시 서버 호출, 유효하면 즉시 렌더링
       var now = Date.now();
-      if (now - lastFetchTime > CACHE_TTL) {
+      if (now - lastFetchTime > CACHE_TTL || allProducts.length === 0) {
         fetchProducts({ showUI: true });
       } else {
         renderList();
@@ -244,7 +335,7 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   // ========================================
-  // 장바구니 (입고 대기열)
+  // 장바구니 (입고 대기열 & Upsert 검증)
   // ========================================
   function addToCart(e) {
     e.preventDefault();
@@ -257,6 +348,46 @@ document.addEventListener('DOMContentLoaded', function () {
 
     localStorage.setItem('lastInspector', ins);
 
+    // 1. 대기열(장바구니) 내 중복 체크
+    var stagedIndex = stagedItems.findIndex(function (it) {
+      return it.productCode === pCode && it.expiryDate === eDate;
+    });
+
+    if (stagedIndex >= 0) {
+      var overwriteStaged = confirm(
+        "이미 임시 대기열에 동일한 유통기한의 상품이 담겨 있습니다.\n입고 정보를 새 값(입고일: " + rDate + ", 조사자: " + ins + ")으로 갱신하시겠습니까?"
+      );
+      if (overwriteStaged) {
+        stagedItems[stagedIndex] = {
+          productCode:  pCode,
+          productName:  pName,
+          expiryDate:   eDate,
+          receivedDate: rDate,
+          inspector:    ins
+        };
+        saveStagedItems();
+        resetInputForm();
+      }
+      return;
+    }
+
+    // 2. 기존 재고 데이터와의 중복 체크 (Upsert 안내)
+    var existingProduct = allProducts.find(function (it) {
+      return it.productCode === pCode && it.expiryDate === eDate;
+    });
+
+    if (existingProduct) {
+      var proceedUpsert = confirm(
+        "💡 [동일 유통기한 중복 안내]\n\n" +
+        "해당 상품(코드: " + pCode + ", 유통기한: " + eDate + ")은 이미 재고에 등록되어 있습니다.\n\n" +
+        "대기열에 추가하여 서버로 일괄 전송 시 기존 행이 최신 입고 정보로 자동 갱신(덮어쓰기)됩니다.\n계속 진행하시겠습니까?"
+      );
+      if (!proceedUpsert) {
+        return;
+      }
+    }
+
+    // 신규 항목 대기열 추가
     stagedItems.push({
       productCode:  pCode,
       productName:  pName,
@@ -265,18 +396,21 @@ document.addEventListener('DOMContentLoaded', function () {
       inspector:    ins
     });
 
-    // 폼 초기화 (날짜·조사자 유지하여 연속 입력 지원)
+    saveStagedItems();
+    resetInputForm();
+  }
+
+  function resetInputForm() {
+    // 폼 초기화 (입고날짜와 조사자는 유지하여 연속 입력 편의 제공)
     DOM.productCode.value = '';
     DOM.productName.value = '';
     DOM.expiryDate.value  = '';
-
-    renderCart();
     DOM.productCode.focus();
   }
 
   function removeFromCart(index) {
     stagedItems.splice(index, 1);
-    renderCart();
+    saveStagedItems();
   }
 
   function renderCart() {
@@ -289,17 +423,15 @@ document.addEventListener('DOMContentLoaded', function () {
     DOM.cartSection.style.display = 'block';
     DOM.cartList.innerHTML = '';
 
-    // Phase 1-3: DocumentFragment로 Reflow 최소화
     var fragment = document.createDocumentFragment();
 
     stagedItems.forEach(function (item, index) {
       var div = document.createElement('div');
       div.className = 'cart-item';
-      // Phase 1-1: escapeHTML 적용
       div.innerHTML =
         '<div class="cart-item-info">' +
           '<strong>' + escapeHTML(item.productName) + '</strong>' +
-          '<span>[' + escapeHTML(item.productCode) + '] 유통기한: ' + escapeHTML(item.expiryDate) + '</span>' +
+          '<span>[' + escapeHTML(item.productCode) + '] 유통기한: ' + escapeHTML(item.expiryDate) + ' (입고: ' + escapeHTML(item.receivedDate) + ')</span>' +
         '</div>' +
         '<button class="remove-btn" type="button" data-index="' + index + '">❌</button>';
       fragment.appendChild(div);
@@ -337,14 +469,20 @@ document.addEventListener('DOMContentLoaded', function () {
       .then(function (res) { return res.json(); })
       .then(function (res) {
         if (res.result === "success") {
-          alert(stagedItems.length + '건이 성공적으로 저장되었습니다.');
+          var msg = stagedItems.length + '건이 성공적으로 처리되었습니다.';
+          if (res.updated > 0) {
+            msg += '\n(신규 추가: ' + res.inserted + '건 / 기존 갱신: ' + res.updated + '건)';
+          }
+          alert(msg);
+
           stagedItems = [];
-          renderCart();
-          lastFetchTime = 0; // 캐시 무효화 → 다음 탭 전환 시 강제 갱신
+          saveStagedItems(); // 로컬스토리지 대기열도 비움
+
+          lastFetchTime = 0; // 캐시 무효화
           fetchProducts();
         } else {
           alert("오류: " + res.message);
-          if (res.message.includes("비밀번호")) {
+          if (res.code === "UNAUTHORIZED" || (res.message && res.message.includes("비밀번호"))) {
             sessionStorage.removeItem('userPin');
             storedPin = "";
             DOM.pinModal.setAttribute('open', true);
@@ -361,17 +499,16 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   // ========================================
-  // 물품 삭제
+  // 물품 삭제 ([상품코드 + 유통기한] 단일 매칭)
   // ========================================
 
   // 삭제 확인 모달 표시
   function showDeleteModal(btn) {
-    if (isDeleting) return; // 삭제 진행 중에는 새 삭제 요청 차단
+    if (isDeleting) return;
 
     pendingDeleteItem = {
       productCode:  btn.dataset.code,
       expiryDate:   btn.dataset.expiry,
-      receivedDate: btn.dataset.received,
       productName:  btn.dataset.name,
       btnElement:   btn
     };
@@ -379,6 +516,7 @@ document.addEventListener('DOMContentLoaded', function () {
     DOM.deleteModalMsg.innerHTML =
       '「' + escapeHTML(btn.dataset.name) + '」 항목을 삭제하시겠습니까?<br>' +
       '<small style="color:#bbc6cd; font-size:1em">유통기한: ' + escapeHTML(btn.dataset.expiry) + '</small>';
+
     // 사유 라디오 초기화 (폐기 기본 선택)
     var defaultRadio = document.querySelector('input[name="deleteReason"][value="폐기"]');
     if (defaultRadio) defaultRadio.checked = true;
@@ -435,7 +573,6 @@ document.addEventListener('DOMContentLoaded', function () {
       action: "delete",
       productCode:  item.productCode,
       expiryDate:   item.expiryDate,
-      receivedDate: item.receivedDate,
       deleteReason: deleteReason,
       deleter:      deleter
     };
@@ -449,13 +586,12 @@ document.addEventListener('DOMContentLoaded', function () {
       .then(function (res) {
         if (res.result === "success") {
           alert("삭제되었습니다.");
-          // 로컬 데이터에서 첫 번째 매칭 항목만 제거
+          // 로컬 데이터에서 [상품코드 + 유통기한] 일치 항목 제거
           var removed = false;
           allProducts = allProducts.filter(function (p) {
             if (!removed &&
                 p.productCode === item.productCode &&
-                p.expiryDate === item.expiryDate &&
-                p.receivedDate === item.receivedDate) {
+                p.expiryDate === item.expiryDate) {
               removed = true;
               return false;
             }
@@ -464,14 +600,14 @@ document.addEventListener('DOMContentLoaded', function () {
           lastFetchTime = 0; // 캐시 무효화
           renderList();
         } else {
-          if (res.code === "ALREADY_DELETED" || (res.message && res.message.includes("이미 다른 사용자")) || (res.message && res.message.includes("찾을 수 없습니다"))) {
+          if (res.code === "ALREADY_DELETED" || (res.message && res.message.includes("이미 다른 사용자")) || (res.message && res.message.includes("존재하지 않는"))) {
             alert("이미 다른 사용자에 의해 처리된 물품입니다.\n최신 목록으로 자동 갱신합니다.");
-            lastFetchTime = 0; // 캐시 무효화
+            lastFetchTime = 0;
             fetchProducts({ showUI: true });
           } else {
             alert("삭제 실패: " + res.message);
             card.classList.remove('card-deleting');
-            if (res.message && res.message.includes("비밀번호")) {
+            if (res.code === "UNAUTHORIZED" || (res.message && res.message.includes("비밀번호"))) {
               sessionStorage.removeItem('userPin');
               storedPin = "";
               DOM.pinModal.setAttribute('open', true);
@@ -494,12 +630,10 @@ document.addEventListener('DOMContentLoaded', function () {
   // ========================================
   function setFilter(status) {
     currentFilter = status;
-    currentPage = 1; // Phase 5: 필터 변경 시 페이지 초기화
+    currentPage = 1; // 필터 변경 시 페이지 초기화
     renderList();
   }
 
-  // Phase 1-3: DocumentFragment + 역방향 루프 최적화
-  // Phase 5: "더 보기" 페이지네이션
   function renderList() {
     var searchKeyword = DOM.searchInput.value.toLowerCase().trim();
     DOM.productList.innerHTML = '';
@@ -518,10 +652,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
     var fragment = document.createDocumentFragment();
 
-    // Phase 5: 페이지네이션 — 표시할 범위 계산
+    // 페이지네이션 — 표시할 범위 계산 (최신순 역방향)
     var startIndex = Math.max(filtered.length - currentPage * PAGE_SIZE, 0);
 
-    // Phase 1-3: 역방향 for 루프 (slice().reverse() 배열 복사 제거)
     for (var i = filtered.length - 1; i >= startIndex; i--) {
       var item = filtered[i];
       var badgeClass = "badge-secondary";
@@ -531,7 +664,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
       var card = document.createElement('div');
       card.className = 'card';
-      // Phase 1-1: escapeHTML 적용
       card.innerHTML =
         '<div class="card-header">' +
           '<span class="card-title">' + escapeHTML(item.productName) + '</span>' +
@@ -540,7 +672,6 @@ document.addEventListener('DOMContentLoaded', function () {
             '<button type="button" class="card-delete-btn" ' +
               'data-code="' + escapeHTML(item.productCode) + '" ' +
               'data-expiry="' + escapeHTML(item.expiryDate) + '" ' +
-              'data-received="' + escapeHTML(item.receivedDate) + '" ' +
               'data-name="' + escapeHTML(item.productName) + '">✕</button>' +
           '</div>' +
         '</div>' +
@@ -550,7 +681,7 @@ document.addEventListener('DOMContentLoaded', function () {
       fragment.appendChild(card);
     }
 
-    // Phase 5: "더 보기" 버튼
+    // "더 보기" 버튼
     if (startIndex > 0) {
       var moreBtn = document.createElement('button');
       moreBtn.className = 'load-more-btn';
@@ -562,7 +693,6 @@ document.addEventListener('DOMContentLoaded', function () {
       fragment.appendChild(moreBtn);
     }
 
-    // Reflow 1회로 일괄 삽입
     DOM.productList.appendChild(fragment);
   }
 
