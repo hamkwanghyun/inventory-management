@@ -6,7 +6,7 @@ document.addEventListener('DOMContentLoaded', function () {
   // ========================================
   // 상수
   // ========================================
-  const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwD8AR3Csj153b_i1t5SKcd_KVib52-EDhhKX41A-deCzwXpsPUlB046a_lnQarY5fs/exec";
+  const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbx2F4BoY78QS7SAlP3oEmmpFdwvy_xmtkhRFk8M7e9thDyxoXir9bndjISglLqEtFvi/exec";
 
   // 정규식 상수화 (Single Source of Truth)
   const CODE_PATTERN = /^(FC|DY|PT|DD)\d{7}$/;
